@@ -331,6 +331,7 @@ const DerivedConfig = struct {
     title_report: bool,
     links: []DerivedConfig.Link,
     link_previews: configpkg.LinkPreviews,
+    link_file_command: ?[]const u8,
     scroll_to_bottom: configpkg.Config.ScrollToBottom,
     notify_on_command_finish: configpkg.Config.NotifyOnCommandFinish,
     notify_on_command_finish_action: configpkg.Config.NotifyOnCommandFinishAction,
@@ -410,6 +411,10 @@ const DerivedConfig = struct {
             .title_report = config.@"title-report",
             .links = links,
             .link_previews = config.@"link-previews",
+            .link_file_command = if (config.@"link-file-command") |v|
+                try alloc.dupe(u8, v)
+            else
+                null,
             .scroll_to_bottom = config.@"scroll-to-bottom",
             .notify_on_command_finish = config.@"notify-on-command-finish",
             .notify_on_command_finish_action = config.@"notify-on-command-finish-action",
@@ -2083,6 +2088,155 @@ fn resolvePathForOpening(
     }
 
     return null;
+}
+
+/// Attempt to open the clicked text as a file using the configured
+/// `link-file-command`. Returns true if the click was handled.
+///
+/// The matched text is parsed for a trailing `:line[:col]` suffix,
+/// resolved against the terminal pwd if relative, and verified to
+/// exist on disk before the command is executed. If any step fails,
+/// false is returned so the caller falls back to the default opener.
+fn openFileWithCommand(self: *Surface, str: []const u8) !bool {
+    const command = self.config.link_file_command orelse return false;
+    const parsed = input.Link.parseFilePath(str);
+    if (parsed.path.len == 0) return false;
+
+    // Expand a leading ~/ to the home directory.
+    var home_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const expanded: []const u8 = if (std.mem.startsWith(u8, parsed.path, "~/"))
+        internal_os.expandHome(parsed.path, &home_buf) catch return false
+    else
+        parsed.path;
+
+    // On success, ownership of the arena (which backs argv) is
+    // transferred to the spawn thread.
+    var arena = ArenaAllocator.init(self.alloc);
+    var arena_owned = true;
+    defer if (arena_owned) arena.deinit();
+    const alloc = arena.allocator();
+
+    // Resolve relative paths against the terminal pwd, which is only
+    // known when shell integration is active.
+    const abs_path: []const u8 = if (std.fs.path.isAbsolute(expanded))
+        expanded
+    else abs: {
+        const terminal_pwd = self.io.terminal.getPwd() orelse return false;
+        break :abs try std.fs.path.resolve(alloc, &.{ terminal_pwd, expanded });
+    };
+
+    // Only handle paths that actually exist; otherwise fall back to the
+    // default opener. This check must run on this thread (not the spawn
+    // thread below): its result decides whether we handle the link at
+    // all versus returning false, which is what preserves the default
+    // open behavior. The expensive part we move off-thread is the
+    // fork/exec, not this stat.
+    std.fs.accessAbsolute(abs_path, .{}) catch return false;
+
+    const line = parsed.line orelse "1";
+    const col = parsed.col orelse "1";
+
+    var argv: std.ArrayList([]const u8) = .empty;
+    var has_file = false;
+    var it = std.mem.tokenizeScalar(u8, command, ' ');
+    while (it.next()) |token| {
+        if (std.mem.indexOf(u8, token, "$FILE") != null) has_file = true;
+        // Substitute $LINE/$COL before $FILE. The line/col values are
+        // validated to be all digits, but abs_path derives from the
+        // clicked terminal text (attacker-controlled) and may contain a
+        // literal "$LINE"/"$COL" that must not be re-substituted.
+        var arg = try std.mem.replaceOwned(u8, alloc, token, "$LINE", line);
+        arg = try std.mem.replaceOwned(u8, alloc, arg, "$COL", col);
+        arg = try std.mem.replaceOwned(u8, alloc, arg, "$FILE", abs_path);
+        try argv.append(alloc, arg);
+    }
+    if (argv.items.len == 0) return false;
+
+    // Without an explicit $FILE placeholder, append path:line:col which
+    // is the form accepted by most editors (zed, subl, code --goto).
+    // The bare path must be duped because abs_path may point into str
+    // or our stack buffer, both of which die before the spawn thread
+    // reads argv.
+    if (!has_file) try argv.append(alloc, if (parsed.line != null)
+        try std.fmt.allocPrint(alloc, "{s}:{s}:{s}", .{ abs_path, line, col })
+    else
+        try alloc.dupe(u8, abs_path));
+
+    log.debug("link-file-command path={s} line={s} col={s}", .{ abs_path, line, col });
+
+    // The fork/exec must not happen on this thread: we are on the GUI
+    // main thread holding the renderer mutex, and forking a large
+    // multi-threaded process can occasionally stall long enough to
+    // freeze the UI plus the renderer and IO threads (which contend on
+    // the same mutex). The spawn thread takes ownership of the arena
+    // backing argv and frees it after the command is reaped.
+    const thread = std.Thread.spawn(.{}, runLinkFileCommand, .{
+        self.alloc,
+        arena,
+        argv.items,
+    }) catch |err| {
+        log.warn("link-file-command failed to spawn thread err={}", .{err});
+        return false;
+    };
+    thread.detach();
+    arena_owned = false;
+
+    return true;
+}
+
+/// Spawn and reap the link-file-command child process. Runs on a
+/// detached thread; takes ownership of the arena backing argv.
+fn runLinkFileCommand(
+    gpa: Allocator,
+    arena_: ArenaAllocator,
+    argv: []const []const u8,
+) void {
+    var arena = arena_;
+    defer arena.deinit();
+
+    var exe: std.process.Child = .init(argv, gpa);
+    exe.stdout_behavior = .Ignore;
+    exe.stderr_behavior = .Ignore;
+    exe.spawn() catch |err| {
+        log.warn("link-file-command failed to spawn err={}", .{err});
+        return;
+    };
+    _ = exe.wait() catch {};
+}
+
+/// Convert an OSC 8 `file://` URI into a local filesystem path, or
+/// null if the URI is not a file URI or refers to another host. The
+/// returned path is percent-decoded and allocated with `alloc`.
+///
+/// The hostname validation mirrors what OSC 7 (pwd reporting) does:
+/// an empty host or "localhost" is local, anything else must match
+/// our hostname exactly.
+fn osc8LocalPath(
+    self: *Surface,
+    alloc: Allocator,
+    uri_str: []const u8,
+) ?[]const u8 {
+    _ = self;
+    if (!std.mem.startsWith(u8, uri_str, "file://")) return null;
+    const uri = internal_os.uri.parse(uri_str, .{
+        .mac_address = comptime builtin.os.tag != .macos,
+    }) catch return null;
+    if (!std.mem.eql(u8, "file", uri.scheme)) return null;
+
+    local: {
+        var host_buffer: [std.Uri.host_name_max]u8 = undefined;
+        const host = uri.getHost(&host_buffer) catch |err| switch (err) {
+            error.UriMissingHost => break :local,
+            error.UriHostTooLong => return null,
+        };
+        if (host.len == 0) break :local;
+        const valid = internal_os.hostname.isLocal(host) catch return null;
+        if (!valid) return null;
+    }
+
+    const path = uri.path.toRawMaybeAlloc(alloc) catch return null;
+    if (path.len == 0) return null;
+    return path;
 }
 
 /// Returns the x/y coordinate of where the IME (Input Method Editor)
@@ -4393,6 +4547,15 @@ fn processLinks(self: *Surface, pos: apprt.CursorPos) !bool {
             });
             defer self.alloc.free(str);
 
+            // If a link-file-command is configured and the clicked text
+            // resolves to a real file, it takes precedence over the
+            // default opener.
+            if (self.openFileWithCommand(str)) |handled| {
+                if (handled) return true;
+            } else |err| {
+                log.warn("error running link-file-command err={}", .{err});
+            }
+
             const resolved_path = try self.resolvePathForOpening(str);
             defer if (resolved_path) |p| self.alloc.free(p);
 
@@ -4405,6 +4568,24 @@ fn processLinks(self: *Surface, pos: apprt.CursorPos) !bool {
                 log.warn("failed to get URI for OSC8 hyperlink", .{});
                 return false;
             };
+
+            // file:// URIs that refer to this host are routed through
+            // link-file-command when configured, same as regex path
+            // matches (e.g. `ls --hyperlink` output).
+            if (self.config.link_file_command != null) osc8_file: {
+                var arena = ArenaAllocator.init(self.alloc);
+                defer arena.deinit();
+                const path = self.osc8LocalPath(
+                    arena.allocator(),
+                    uri,
+                ) orelse break :osc8_file;
+                if (self.openFileWithCommand(path)) |handled| {
+                    if (handled) return true;
+                } else |err| {
+                    log.warn("error running link-file-command err={}", .{err});
+                }
+            }
+
             try self.openUrl(.{ .kind = .unknown, .url = uri });
         },
     }

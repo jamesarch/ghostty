@@ -1435,6 +1435,38 @@ link: RepeatableLink = .{},
 /// Available since: 1.2.0
 @"link-previews": LinkPreviews = .true,
 
+/// Command to execute when clicking on a matched file path instead of
+/// opening it with the default system handler. This enables "semantic
+/// history" behavior similar to iTerm2: clicking a path such as
+/// `src/main.zig:42:10` in compiler output opens your editor at that
+/// exact location.
+///
+/// The clicked text is parsed for a trailing `:line[:column]` suffix,
+/// resolved against the terminal working directory if relative (requires
+/// shell integration for the pwd to be known), and verified to exist on
+/// disk. If any of these steps fail, the default open behavior is used
+/// instead.
+///
+/// The command is split on spaces and supports the following placeholders
+/// in any argument: `$FILE` (absolute path), `$LINE` and `$COL` (both
+/// default to `1` when not present in the clicked text). If no `$FILE`
+/// placeholder is present, `path:line:col` is appended as the final
+/// argument, a form accepted by most editors (e.g. zed, subl,
+/// `code --goto`).
+///
+/// Examples:
+///
+///   * `link-file-command = /usr/local/bin/zed`
+///   * `link-file-command = /opt/homebrew/bin/code --goto`
+///   * `link-file-command = open -a TextMate`
+///
+/// Note: the command is executed directly (not via a shell) and inherits
+/// the GUI application environment, which on macOS has a minimal `PATH`.
+/// Prefer absolute paths to the editor binary.
+///
+/// By default this is unset and file paths open with the system opener.
+@"link-file-command": ?[:0]const u8 = null,
+
 /// Whether to start the window in a maximized state. This setting applies
 /// to new windows and does not apply to tabs, splits, etc. However, this setting
 /// will apply to all new windows, not just the first one.
